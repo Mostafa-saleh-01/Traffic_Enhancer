@@ -2,6 +2,7 @@ import cv2
 import time
 import serial
 import requests
+import threading
 from ultralytics import YOLO
 from deep_sort_realtime.deepsort_tracker import DeepSort
 import numpy as np
@@ -9,31 +10,97 @@ from collections import deque
 
 # CONFIGURATION / TUNABLE PARAMETERS
 
-YOLO_MODEL = "yolov8n.pt"   
-IMG_SIZE = 640              
-CONF_THRESH = 0.25          
-IOU_THRESH = 0.45           
-MIN_BOX_AREA = 400          
-MOTION_OVERLAP_THRESH = 0.15  
-SMOOTH_WINDOW = 5          
-CAM_INDEX = 1              
-
+YOLO_MODEL = "yolov8n.pt"
+IMG_SIZE = 640
+CONF_THRESH = 0.25
+IOU_THRESH = 0.45
+MIN_BOX_AREA = 400
+MOTION_OVERLAP_THRESH = 0.15
+SMOOTH_WINDOW = 5
+CAM_INDEX = 1
 
 # Telegram Setup
 
 BOT_TOKEN = "8249774665:AAF-tCqD81DY_A-nob-g8Vvf1qq0MkL0les"
-CHAT_ID = [6192385092, 5494708181]
+CHAT_ID = [6192385092, 742000924]  # users to receive alerts
 
-def send_telegram(text):
+# Only these chat IDs can trigger Emergency
+ADMINS = [6192385092]  # admin IDs
+
+# Normal congestion alert
+CONGESTION_MESSAGE = (
+    "🚨 *Traffic Alert*\n\n"
+    "There is congestion now in **El Nabawy Elmohandes street** (Kafr El-Sheikh).\n\n"
+    "Suggested alternative road:\n"
+    "➡ **al-khalifa al-maamoun street**\n"
+    "📍 Location:\n"
+    "https://maps.app.goo.gl/Bif7rGTuHb7sWqa9A"
+)
+
+# Emergency alert for emergency vehicles
+EMERGENCY_MESSAGE = (
+    "🚨 *Emergency Vehicle Alert*\n\n"
+    "An emergency vehicle is passing through **El Nabawy Elmohandes street** (Kafr El-Sheikh).\n"
+    "Please avoid the emergency lane and give way immediately.\n\n"
+    "Suggested alternative road:\n"
+    "➡ **al-khalifa al-maamoun street**\n"
+    "📍 Location:\n"
+    "https://maps.app.goo.gl/Bif7rGTuHb7sWqa9A"
+)
+
+def send_telegram(text, chat_list=CHAT_ID):
     try:
         url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-        for chat in CHAT_ID:
-            requests.get(url, params={"chat_id": chat, "text": text}, timeout=1)
+        for chat in chat_list:
+            requests.get(
+                url,
+                params={"chat_id": chat, "text": text, "parse_mode": "Markdown"},
+                timeout=1
+            )
     except Exception as e:
         print("⚠ Telegram message failed:", e)
 
 congestion_alert_sent = False
 
+# Telegram Emergency Listener
+
+last_update_id = 0
+
+def telegram_listener():
+    global last_update_id
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
+
+    while True:
+        try:
+            response = requests.get(
+                url,
+                params={"offset": last_update_id + 1, "timeout": 10},
+                timeout=15
+            ).json()
+
+            if response.get("ok"):
+                for update in response["result"]:
+                    last_update_id = update["update_id"]
+
+                    message = update.get("message", {})
+                    text = message.get("text", "").strip()
+                    chat_id = message.get("chat", {}).get("id")
+
+                    # Only allow admins to trigger Emergency
+                    if text.lower() == "emergency" and chat_id in ADMINS:
+                        # Send EMERGENCY message to all users
+                        send_telegram(EMERGENCY_MESSAGE, chat_list=CHAT_ID)
+                        # Force TL1 & TL3 green, TL2 & TL4 red
+                        send_to_arduino("TL13_GREEN")
+                        print("⚠ Emergency vehicle alert activated by admin!")
+
+        except Exception as e:
+            print("⚠ Telegram listener error:", e)
+
+        time.sleep(1)
+
+# Start Telegram listener thread
+threading.Thread(target=telegram_listener, daemon=True).start()
 
 # Arduino Setup
 
@@ -44,20 +111,18 @@ try:
     print("Arduino connected.")
 except:
     arduino = None
-    print("Arduino NOT connected.")
+    print("⚠ Arduino NOT connected.")
 
 def send_to_arduino(msg):
     if arduino:
         arduino.write((msg + "\n").encode())
         print(f"[Arduino] {msg}")
 
-
 # Traffic light timing
 
-TL_CYCLE = 10  # seconds
+TL_CYCLE = 10
 last_switch = time.time()
-TL_state = 0  # 0 = TL1&3 green, TL2&4 red | 1 = TL1&3 red, TL2&4 green
-
+TL_state = 0
 
 # YOLO + DeepSORT initialization
 
@@ -65,9 +130,8 @@ print("Loading YOLO model:", YOLO_MODEL)
 model = YOLO(YOLO_MODEL)
 tracker = DeepSort(max_age=30, n_init=3)
 
-# -----------------------------------------
 # Video Input
-# -----------------------------------------
+
 cap = cv2.VideoCapture(CAM_INDEX)
 if not cap.isOpened():
     print("❌ Cannot open camera index", CAM_INDEX)
@@ -78,6 +142,7 @@ width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
 height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
 fourcc = cv2.VideoWriter_fourcc(*"mp4v")
 out = cv2.VideoWriter("output_analysis.mp4", fourcc, fps, (width, height))
+
 BACKEND_URL = "http://127.0.0.1:8000/update"
 start_time = time.time()
 
@@ -101,13 +166,11 @@ def motion_overlap_fraction(mask, x1, y1, x2, y2):
 
 print("Starting main loop... (press 'q' to quit)")
 
-# -----------------------------------------
 # MAIN LOOP
-# -----------------------------------------
+
 while True:
     ret, frame = cap.read()
     if not ret:
-        print("frame read failed, retrying...")
         time.sleep(0.1)
         continue
 
@@ -116,71 +179,64 @@ while True:
     cv2.putText(frame, f"Timer: {timer_text}", (20, 80),
                 cv2.FONT_HERSHEY_SIMPLEX, 1.0, (0, 200, 255), 3)
 
-    # motion mask
     fgmask = bg_sub.apply(frame)
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5,5))
     fgmask = cv2.morphologyEx(fgmask, cv2.MORPH_OPEN, kernel)
     fgmask = cv2.morphologyEx(fgmask, cv2.MORPH_DILATE, kernel, iterations=1)
 
-    # YOLO detection
-    results = model(frame, imgsz=IMG_SIZE, conf=CONF_THRESH, iou=IOU_THRESH, device=None, augment=False, verbose=False)
+    results = model(frame, imgsz=IMG_SIZE, conf=CONF_THRESH,
+                    iou=IOU_THRESH, verbose=False)
+
     detections = []
     for r in results:
         for box in r.boxes:
             conf = float(box.conf[0])
             x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
             area = (x2 - x1) * (y2 - y1)
-            if area < MIN_BOX_AREA: continue
+            if area < MIN_BOX_AREA:
+                continue
             overlap = motion_overlap_fraction(fgmask, x1, y1, x2, y2)
-            if overlap < MOTION_OVERLAP_THRESH: continue
+            if overlap < MOTION_OVERLAP_THRESH:
+                continue
             w, h = float(x2 - x1), float(y2 - y1)
             detections.append(([float(x1), float(y1), w, h], conf, "object"))
 
-    # Tracking
     tracks = tracker.update_tracks(detections, frame=frame)
     car_count = sum(1 for t in tracks if t.is_confirmed())
     history.append(car_count)
-    smooth_count = int(np.median(np.array(history))) if len(history) > 0 else car_count
+    smooth_count = int(np.median(history)) if history else car_count
 
     for track in tracks:
-        if not track.is_confirmed(): continue
+        if not track.is_confirmed():
+            continue
         x1, y1, x2, y2 = map(int, track.to_ltrb())
         cx, cy = int((x1+x2)/2), int((y1+y2)/2)
         cv2.circle(frame, (cx, cy), 5, (0,0,255), -1)
-        cv2.putText(frame, f"ID {track.track_id}", (cx-15, cy-12), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255,255,255),1)
+        cv2.putText(frame, f"ID {track.track_id}", (cx-15, cy-12),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255,255,255),1)
 
     cv2.putText(frame, f"Cars in View: {smooth_count}", (20,40),
                 cv2.FONT_HERSHEY_SIMPLEX, 1.1, (0,255,0),3)
 
-    # -------------------------
-    # Traffic light alternation
-    # -------------------------
     if time.time() - last_switch >= TL_CYCLE:
-        TL_state = 1 - TL_state  # toggle state
+        TL_state = 1 - TL_state
         last_switch = time.time()
         if TL_state == 0:
-            send_to_arduino("TL13_GREEN")  # TL1&3 green, TL2&4 red
+            send_to_arduino("TL13_GREEN")
         else:
-            send_to_arduino("TL24_GREEN")  # TL2&4 green, TL1&3 red
+            send_to_arduino("TL24_GREEN")
 
-    # backend update
     congestion = smooth_count >= 5
     try:
-        requests.post(BACKEND_URL, json={"car_count": int(smooth_count), "congestion": congestion}, timeout=0.3)
-    except Exception:
+        requests.post(BACKEND_URL,
+                      json={"car_count": smooth_count, "congestion": congestion},
+                      timeout=0.3)
+    except:
         pass
 
-    # telegram alert
+    # Send normal congestion message
     if congestion and not congestion_alert_sent:
-        message = (
-            "🚨 *Traffic Alert*\n\n"
-            "There is congestion now in **شارع النبوي المهندس** (Kafr El-Sheikh).\n\n"
-            "Suggested alternative road:\n"
-            "➡ **شارع الخليفة المأمون**\n"
-            "📍 Location:\n"
-            "https://maps.app.goo.gl/Bif7rGTuHb7sWqa9A"
-        )
-        send_telegram(message)
+        send_telegram(CONGESTION_MESSAGE)
         congestion_alert_sent = True
     elif not congestion:
         congestion_alert_sent = False
